@@ -1,0 +1,373 @@
+-- `map` (#1063): a ranked outline of the work tree within a token budget, the
+-- way Aider's repo map orients a model in a repository it has not seen. Pure
+-- over an index the caller has already found fresh.
+--
+-- The files are ranked by PageRank over the index's reference graph: an edge
+-- from a file to every file it imports, and from a file to the files that
+-- define a name it uses (shared among them when several do; a name defined in
+-- more than AMBIGUOUS files says nothing about any one of them). A definition
+-- is worth the rank of the files that use it. The answer lists the files best
+-- first, each with its most-used definitions, until the budget is spent.
+
+import std::collections::{BTreeMap, BTreeSet}
+
+import crate::index::{Index, files_at, imports_of}
+
+pub const DEFAULT_BUDGET : usize = 1500
+
+pub const MAX_BUDGET : usize = 20000
+
+-- A name defined in more files than this carries no edge.
+pub const AMBIGUOUS : usize = 8
+
+-- Definitions shown per file, at most.
+pub const SHOWN_DEFS : usize = 6
+
+-- PageRank's damping and its rounds (it settles well before 40 on a code graph).
+pub const DAMPING : f64 = 0.85
+
+pub const ROUNDS : usize = 40
+
+-- About how many tokens a text costs a model: one per four characters.
+pub tokens_of : &str -> usize
+tokens_of s = s.chars ().count ().div_ceil 4
+
+float : usize -> f64
+float n = f64::from $ (u32::try_from n).unwrap_or u32::MAX
+
+
+-- A name more than one in WORDY of the files of its scope say is a word of the
+-- language (Lua's `table`, a Nix `config`), not a reference to one definition;
+-- it carries no edge once the scope has at least WORDY_FLOOR files.
+pub const WORDY : usize = 4
+
+pub const WORDY_FLOOR : usize = 40
+
+-- What one definition is referenced by: the weight of each referencing file's
+-- edge, and those files (in the definition's scope, not its own file).
+@derive Debug Clone
+pub data Credit
+  pub weight f64
+  pub users  (Vec usize)
+
+-- The ranked graph: the files (as the index orders them), each one's rank, and
+-- each (file, name) definition's credit.
+@derive Debug Clone
+pub data Graph
+  pub files   (Vec String)
+  pub rank    (Vec f64)
+  pub credits (BTreeMap (usize, String) Credit)
+
+added : &mut BTreeMap (usize, usize) f64 -> usize -> usize -> f64 -> ()
+added weights a b w =
+  old = (weights.get (&(a, b))).copied ().unwrap_or 0.0
+  weights.insert (a, b) (old + w)
+  ()
+
+-- Definitions that can be referenced: not tests, and not plain Nix bindings
+-- (`enable = …` names an attribute; impact leaves them out too).
+pub counted : &str -> bool
+counted kind = kind != "test" && kind != "binding"
+
+-- Names the language itself provides: a use of one is never a use of a
+-- definition in the repository that happens to share it (Lua's `table.insert`
+-- is not `function M.table`).
+pub builtin : &str -> &str -> bool
+builtin scope name =
+  | scope.starts_with "lua:" = (lua_builtins ()).contains (&name)
+  | scope == "import:python" = (python_builtins ()).contains (&name)
+  | _                        = false
+
+lua_builtins : Vec (&'static str)
+lua_builtins = ["table", "string", "math", "print", "pairs", "ipairs", "select", "type", "tostring", "tonumber", "next", "error", "assert", "unpack", "setmetatable", "getmetatable", "rawget", "rawset", "require", "insert", "remove", "sort", "concat", "format", "find", "sub", "gsub", "match", "len", "rep", "byte", "char", "floor", "ceil", "max", "min", "abs", "random", "time", "date", "os", "io", "coroutine", "debug"].to_vec ()
+
+python_builtins : Vec (&'static str)
+python_builtins = ["print", "len", "range", "list", "dict", "set", "str", "int", "float", "bool", "type", "object", "open", "isinstance", "super", "enumerate", "zip", "map", "filter", "sorted", "min", "max", "sum", "any", "all", "iter", "next", "repr", "format", "getattr", "setattr", "hasattr", "Exception", "ValueError", "KeyError", "TypeError"].to_vec ()
+
+-- Tests rarely orient a reader: a test file is listed as if its rank were a
+-- quarter of what it is.
+pub test_path : &str -> bool
+test_path p = p.contains "/tests/" || p.contains "/test/" || p.contains ".test." || p.contains "_test." || p.contains "test_" || p.ends_with ".assay.nix" || p.contains "/spec/" || p.ends_with "_spec.lua"
+
+shown_rank : &Graph -> usize -> f64
+shown_rank g i =
+  | test_path (&g.files[i]) = g.rank[i] / 4.0
+  | _                       = g.rank[i]
+
+-- Who defines and who uses each name, by file position.
+names_of : &Index -> (BTreeMap String (Vec usize), BTreeMap String (BTreeSet usize))
+names_of idx =
+  mut owners = BTreeMap::new () : BTreeMap String (Vec usize)
+  mut users  = BTreeMap::new () : BTreeMap String (BTreeSet usize)
+  mut it = idx.files.values ().enumerate ().into_iter ()
+  loop
+    Some ie = it.next () else break
+    (i, e) = ie
+    mut it1 = (&e.facts.defs).into_iter ()
+    loop
+      Some d = it1.next () else break
+      | counted (&d.kind) =
+        list = (owners.entry (d.name.clone ())).or_default ()
+        | list.last () != Some (&i) = list.push i
+    mut it1 = (&e.facts.uses).into_iter ()
+    loop
+      Some u = it1.next () else break
+      (users.entry (u.name.clone ())).or_default ().insert i
+  (owners, users)
+
+-- Where a name a file defines can be used from, so that a use is one the
+-- language could resolve: a Rust or Voltaic crate; a Lua addon (the .toc that
+-- lists the file, else its directory); for Nix, shell and Python, only a file
+-- that imports it ("import:" scopes, checked against the imports). Other files
+-- are a scope of their own.
+pub scopes_of : &Index -> Vec String
+scopes_of idx =
+  mut toc_of = BTreeMap::new () : BTreeMap String String
+  mut it = idx.files.values ().into_iter ()
+  loop
+    Some e = it.next () else break
+    | e.facts.lang == "toc" =
+      mut it1 = (&e.facts.links).into_iter ()
+      loop
+        Some l = it1.next () else break
+        | l.candidates.first () is Some c = toc_of.insert (c.clone ()) (e.path.clone ())
+  (idx.files.values ().map (\e -> scope_for (&toc_of) (&e.facts.lang) (&e.path))).collect ()
+
+scope_for : &BTreeMap String String -> &str -> &str -> String
+scope_for toc_of lang path =
+  | lang == "rust" || lang == "voltaic"                = crate::index::scope_of lang path
+  | lang == "lua"                                      = "lua:{(toc_of.get path).cloned ().unwrap_or_else (\-> crate::lang::dir_of path)}"
+  | lang == "nix" || lang == "shell" || lang == "python" = "import:{lang}"
+  | _                                                  = "file:{path}"
+
+-- The imports as (importer, imported) file positions.
+import_pairs : &Index -> BTreeSet (usize, usize)
+import_pairs idx =
+  pos     = (idx.files.keys ().enumerate ().map (\p -> (p.1.clone (), p.0))).collect () : BTreeMap String usize
+  mut out = BTreeSet::new () : BTreeSet (usize, usize)
+  mut it = (imports_of idx).into_iter ()
+  loop
+    Some ft = it.next () else break
+    (from, targets) = ft
+    | pos.get (&from) is Some a =
+      mut it1 = targets.iter ()
+      loop
+        Some t = it1.next () else break
+        | pos.get t is Some b = out.insert (*a, *b)
+  out
+
+-- Each definition's credit: a use counts from a file the name can reach
+-- (`scopes_of`), shared among the files defining the name, and weighted by how
+-- rare the name is in the scope (log of files over users).
+credits_of : &Index -> Vec String -> BTreeMap (usize, String) Credit
+credits_of idx scopes =
+  imported = import_pairs idx
+  (owners, users) = names_of idx
+  mut sizes = BTreeMap::new () : BTreeMap String usize
+  mut it = (&scopes).into_iter ()
+  loop
+    Some s = it.next () else break
+    old = (sizes.get s).copied ().unwrap_or 0
+    sizes.insert (s.clone ()) (old + 1)
+  mut out = BTreeMap::new () : BTreeMap (usize, String) Credit
+  mut it = owners.iter ()
+  loop
+    Some no = it.next () else break
+    (name, os) = no
+    | os.len () <= AMBIGUOUS =
+      all = (users.get name).cloned ().unwrap_or_default ()
+      mut it1 = os.iter ()
+      loop
+        Some b = it1.next () else break
+        scope = &scopes[*b]
+        size  = (sizes.get scope).copied ().unwrap_or 1
+        needs = scope.starts_with "import:"
+        near  = ((all.iter ().filter (\a -> **a != *b && &scopes[**a] == scope && (!needs || imported.contains (&(**a, *b))))).copied ()).collect () : Vec usize
+        wordy = size >= WORDY_FLOOR && near.len () * WORDY > size
+        | !near.is_empty () && !wordy && !(builtin scope name) =
+          rare = (float size / float (near.len ())).ln ().max 0.1
+          out.insert (*b, name.clone ()) (Credit {
+            weight = rare / float (os.len ()),
+            users = near,
+          })
+  out
+
+-- The reference graph's weighted edges: user to definer, importer to imported.
+edges_of : &Index -> &BTreeMap (usize, String) Credit -> BTreeMap (usize, usize) f64
+edges_of idx credits =
+  mut weights = BTreeMap::new () : BTreeMap (usize, usize) f64
+  mut it = credits.iter ()
+  loop
+    Some kc = it.next () else break
+    (k, c) = kc
+    mut it1 = c.users.iter ()
+    loop
+      Some a = it1.next () else break
+      added (&mut weights) (*a) k.0 c.weight
+  mut it = (import_pairs idx).into_iter ()
+  loop
+    Some ab = it.next () else break
+    added (&mut weights) ab.0 ab.1 1.0
+  weights
+
+-- PageRank over the edges: a file's rank flows along its edges in proportion
+-- to their weight; a file with none spreads it over every file.
+pub ranks_of : usize -> &BTreeMap (usize, usize) f64 -> Vec f64
+ranks_of n weights =
+  | n == 0 = Vec::new ()
+  | _      =
+    mut out_of = BTreeMap::new () : BTreeMap usize f64
+    mut it = weights.iter ()
+    loop
+      Some kw = it.next () else break
+      (k, w) = kw
+      old    = (out_of.get (&k.0)).copied ().unwrap_or 0.0
+      out_of.insert k.0 (old + *w)
+    -- Into each file: (from, the share of from's rank it gets).
+    mut incoming = ((0..n).map (\_i -> Vec::new ())).collect () : Vec (Vec (usize, f64))
+    mut it = weights.iter ()
+    loop
+      Some kw = it.next () else break
+      (k, w) = kw
+      total  = (out_of.get (&k.0)).copied ().unwrap_or 1.0
+      incoming[k.1].push (k.0, *w / total)
+    whole     = float n
+    mut rank  = ((0..n).map (\_i -> 1.0 / whole)).collect () : Vec f64
+    mut round = 0 : usize
+    loop
+      | round >= ROUNDS =
+        break
+      dangling = (((0..n).filter (\i -> !out_of.contains_key i)).map (\i -> rank[i])).sum () : f64
+      base     = (1.0 - DAMPING) / whole + DAMPING * dangling / whole
+      next     = (incoming.iter ().map (\ins -> base + DAMPING * flow (&rank) ins)).collect () : Vec f64
+      rank := next
+      round := 1 + round
+    rank
+
+-- The rank flowing into one file.
+flow : &[f64] -> &[(usize, f64)] -> f64
+flow rank ins = (ins.iter ().map (\e -> rank[e.0] * e.1)).sum ()
+
+pub graph_of : &Index -> Graph
+graph_of idx =
+  scopes  = scopes_of idx
+  credits = credits_of idx scopes
+  weights = edges_of idx (&credits)
+  files   = idx.files.keys ().cloned ().collect () : Vec String
+  rank    = ranks_of (files.len ()) (&weights)
+  Graph {
+    files,
+    rank,
+    credits,
+  }
+
+-- A file's definitions that others use, best first, as "kind name:line".
+top_defs : &Index -> &Graph -> usize -> Vec String
+top_defs idx g i =
+  mut scored = Vec::new () : Vec (f64, usize, String)
+  mut seen   = BTreeSet::new () : BTreeSet String
+  | idx.files.get (&g.files[i]) is Some e =
+    mut it = (&e.facts.defs).into_iter ()
+    loop
+      Some d = it.next () else break
+      | g.credits.get (&(i, d.name.clone ())) is Some c =
+        | seen.insert (d.name.clone ()) =
+          score = c.weight * ((c.users.iter ().map (\a -> g.rank[*a])).sum () : f64)
+          scored.push (score, d.line, "{d.kind} {d.name}:{d.line}")
+  scored.sort_by (\a b -> (b.0.total_cmp (&a.0)).then (a.1.cmp (&b.1)))
+  ((scored.into_iter ().take SHOWN_DEFS).map (\s -> s.2)).collect ()
+
+
+-- The outline of the files at `rel` (every file when empty), in about `budget` tokens.
+pub map_of : &Index -> &str -> usize -> String
+map_of idx rel budget =
+  targets = files_at idx rel
+  | targets.is_empty () = "{rel} is not in the index\n"
+  | _                   =
+    g         = graph_of idx
+    inside    = targets.into_iter ().collect () : BTreeSet String
+    mut order = ((g.files.iter ().enumerate ().filter (\p -> inside.contains (p.1))).map (\p -> p.0)).collect () : Vec usize
+    order.sort_by (\a b -> ((shown_rank (&g) (*b)).total_cmp (&shown_rank (&g) (*a))).then (a.cmp b))
+    label =
+      | rel.is_empty () = ".".to_string ()
+      | _               = rel.to_string ()
+    mut out   = "map of {label}: {order.len ()} files, most-referenced first; each with its most-used definitions (kind name:line)\n"
+    mut used  = tokens_of (&out) + 20
+    mut shown = 0 : usize
+    mut stop  = false
+    mut it = order.iter ()
+    loop
+      Some i = it.next () else break
+      | stop =
+        break
+      defs = top_defs idx (&g) (*i)
+      full =
+        | defs.is_empty () = "{g.files[*i]}\n"
+        | _                = "{g.files[*i]}: {defs.join ", "}\n"
+      bare = "{g.files[*i]}\n"
+      | used + tokens_of (&full) <= budget =
+        used := used + tokens_of (&full)
+        out.push_str (&full)
+        shown := 1 + shown
+      | used + tokens_of (&bare) <= budget =
+        used := used + tokens_of (&bare)
+        out.push_str (&bare)
+        shown := 1 + shown
+      | _                                  =
+        stop := true
+    | shown < order.len () = out.push_str (&"[{order.len () - shown} more files ranked lower: raise budget_tokens, or map a directory]\n")
+    out
+
+test "tokens are about a quarter of the characters"
+  assert_eq! \-> tokens_of "" \-> 0
+  assert_eq! \-> tokens_of "abcde" \-> 2
+
+test "PageRank: the file everything points at ranks first, and rank sums to one"
+  mut w = BTreeMap::new () : BTreeMap (usize, usize) f64
+  added (&mut w) 0 2 1.0
+  added (&mut w) 1 2 1.0
+  added (&mut w) 2 0 0.5
+  r = ranks_of 3 (&w)
+  assert! \-> r[2] > r[0] && r[0] > r[1] \-> "{r:?}"
+  total = r.iter ().sum () : f64
+  assert! \-> (total - 1.0).abs () < 0.000001 \-> "{total}"
+  assert! \-> (ranks_of 0 (&w)).is_empty ()
+
+test "map: the most-referenced file and its most-used definition first, then the rest"
+  (p, root) = crate::index::fixture "map"
+  idx       = (crate::index::build (&p) (&root) 1 None).index
+  out       = map_of (&idx) "" 1500
+  lines     = out.lines ().collect () : Vec (&str)
+  assert! \-> lines[0].starts_with "map of .: 9 files, most-referenced first" \-> "{out}"
+  assert! \-> lines[1].starts_with "src/policy.vlt: fn verdict:2" \-> "{out}"
+  assert! \-> lines[2].starts_with "src/tools.vlt: fn judged:3" && out.contains "\nnix/mod.nix\n" \-> "{out}"
+  assert! \-> !out.contains "more files" \-> "{out}"
+
+test "map: the budget cuts the list and says so; a directory maps only its files"
+  (p, root) = crate::index::fixture "map-budget"
+  idx       = (crate::index::build (&p) (&root) 1 None).index
+  small     = map_of (&idx) "" 60
+  assert! \-> tokens_of (&small) <= 60 + 25 && small.contains "more files ranked lower" \-> "{small}"
+  assert! \-> small.contains "src/policy.vlt" \-> "{small}"
+  nix = map_of (&idx) "nix" 1500
+  assert! \-> nix.starts_with "map of nix: 2 files" && !nix.contains "src/" \-> "{nix}"
+  assert! \-> (map_of (&idx) "nowhere" 1500).contains "not in the index"
+
+test "builtins and test files: a language's own names are no reference, tests list lower"
+  assert! \-> builtin "lua:a/a.toc" "table" && !(builtin "lua:a/a.toc" "draw")
+  assert! \-> builtin "import:python" "print" && !(builtin "import:nix" "print")
+  assert! \-> test_path "a/tests/x.lua" && test_path "f/default.assay.nix" && !(test_path "src/main.rs")
+
+test "map: a Lua addon's files reach each other through its .toc; a tight budget lists bare paths"
+  (p, root) = crate::index::fixture "map-lua"
+  (std::fs::create_dir_all $ &"{root}/Addon/tests").ok ()
+  (std::fs::write (&"{root}/Addon/Addon.toc") "## Title: A\ncore.lua\nui.lua\n").ok ()
+  (std::fs::write (&"{root}/Addon/core.lua") "function draw(f)\nend\n").ok ()
+  (std::fs::write (&"{root}/Addon/ui.lua") "local function show()\n  draw(1)\nend\n").ok ()
+  (std::fs::write (&"{root}/Addon/tests/core.test.lua") "draw(2)\n").ok ()
+  idx = (crate::index::build (&p) (&root) 1 None).index
+  out = map_of (&idx) "Addon" 1500
+  assert! \-> out.contains "\nAddon/core.lua: function draw:1\n" \-> "{out}"
+  head  = "map of .: 13 files, most-referenced first; each with its most-used definitions (kind name:line)\n"
+  tight = map_of (&idx) "" (tokens_of head + 20 + 4)
+  assert! \-> tight.contains "\nsrc/policy.vlt\n" \-> "{tight}"

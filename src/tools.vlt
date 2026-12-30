@@ -123,7 +123,8 @@ call srv name args =
   | name is "uses"    = query_tool srv "uses" args
   | name is "deps"    = query_tool srv "deps" args
   | name is "impact"  = query_tool srv "impact" args
-  | _                 = err_answer "vctx has no tool {name}: read, search, tree, glob, index, symbols, uses, deps and impact"
+  | name is "map"     = query_tool srv "map" args
+  | _                 = err_answer "vctx has no tool {name}: read, search, tree, glob, index, symbols, uses, deps, impact and map"
 
 fingerprint : &std::fs::Metadata -> String
 fingerprint m =
@@ -229,6 +230,7 @@ search_tool srv args =
         max_results = capped (int_arg args "max_results") 100 1000,
         ignore_case = bool_arg args "ignore_case",
         fixed = bool_arg args "fixed_strings",
+        ast = bool_arg args "ast",
         reach = Reach {
           depth = None,
           ...reach_arg args
@@ -304,6 +306,9 @@ deps_def = tool_def "deps" "File dependencies from the code index: what a file (
 impact_def : Value
 impact_def = tool_def "impact" "What changing a file (or a directory) reaches: every file that imports it, directly or through others, by distance; and the files that use the names it alone defines. A stale index is refused." ([described "path" "string" "a file or directory in the work tree", described "limit" "integer" "most files and names listed (default 100, at most 1000)", described "stale" "boolean" STALE_DOC].to_vec ()) $ ["path"].to_vec ()
 
+map_def : Value
+map_def = tool_def "map" "A ranked outline of the work tree within a token budget, to orient in an unfamiliar repository: the most-referenced files first (PageRank over the index's imports and uses), each with its most-used definitions as kind name:line. A stale index is refused." ([described "path" "string" "only files under this directory (default: the working directory)", described "budget_tokens" "integer" "about how many tokens the answer may take (default 1500, at most 20000)", described "stale" "boolean" STALE_DOC].to_vec ()) $ Vec::new ()
+
 -- What a code index query asks.
 @derive Debug Clone PartialEq Eq
 data Ask
@@ -311,12 +316,17 @@ data Ask
   | Uses String usize
   | Deps String
   | Impact String usize
+  | Map String usize
 
 -- A path an agent gave, judged by the policy, as the index names it (relative to the root).
 in_root : &Server -> &str -> &Value -> Result (String, String) Answer
 in_root srv tool args =
   input = ((str_arg args "path").ok_or (err_answer "{tool} needs a path"))?
-  abs   = (judged srv tool $ &input)?
+  rel_of srv tool $ &input
+
+rel_of : &Server -> &str -> &str -> Result (String, String) Answer
+rel_of srv tool input =
+  abs = (judged srv tool input)?
   rel =
     | abs == srv.root = Some $ String::new ()
     | _               = (abs.strip_prefix (&"{srv.root}/")).map (\r -> r.to_string ())
@@ -337,6 +347,9 @@ asked srv tool args =
   | tool is "deps"    =
     (abs, rel) = (in_root srv tool args)?
     Ok (Ask::Deps rel, [abs].to_vec ())
+  | tool is "map"     =
+    (abs, rel) = (rel_of srv tool $ &path_of args)?
+    Ok (Ask::Map rel (capped (int_arg args "budget_tokens") crate::map::DEFAULT_BUDGET crate::map::MAX_BUDGET), [abs].to_vec ())
   | _                 =
     (abs, rel) = (in_root srv tool args)?
     Ok (Ask::Impact rel (capped (int_arg args "limit") 100 1000), [abs].to_vec ())
@@ -347,6 +360,7 @@ answered idx ask =
   | ask is Ask::Uses name limit      = uses_of idx name (*limit)
   | ask is Ask::Deps rel             = deps_of idx rel
   | ask is Ask::Impact rel limit     = impact_of idx rel (*limit)
+  | ask is Ask::Map rel budget       = crate::map::map_of idx rel (*budget)
 
 -- The store of this server's index.
 store_file : &Server -> String
@@ -413,10 +427,10 @@ query_tool srv tool args =
 pub definitions : Vec Value
 definitions =
   read_def   = tool_def "read" "Read a file. mode: full (default; the whole text, cut at 2000 lines; an unchanged file read whole earlier in this session answers in one line unless fresh=true), lines:N-M (a numbered range; lines:N one line, lines:N- to the end), tail:N (the last N lines), signatures (a numbered outline of the declarations, for Rust, Voltaic, Nix, Python, TS/JS, Go, Lua, shell, nushell, Elixir, Gleam, Markdown, TOML, YAML). Relative paths are taken from the session's working directory. Credentials and keys are refused by policy." ([described "path" "string" "the file", described "mode" "string" "full | lines:N-M | tail:N | signatures", described "fresh" "boolean" "send the text even if unchanged since the last full read"].to_vec ()) $ ["path"].to_vec ()
-  search_def = tool_def "search" "Search file contents with a regular expression (Rust regex syntax), like ripgrep: .gitignore and .vctxignore respected, hidden files skipped unless hidden=true, binary and denied files never read. Answers path:line:text, at most max_results (default 100)." ([described "pattern" "string" "the regular expression", described "path" "string" "directory or file to search (default: the working directory)", described "include" "string" "only files matching this glob (a glob without / matches the file name)", described "max_results" "integer" "most matching lines (default 100, at most 1000)", described "ignore_case" "boolean" "case-insensitive", described "fixed_strings" "boolean" "the pattern is a literal string", described "hidden" "boolean" "include hidden files"].to_vec ()) $ ["pattern"].to_vec ()
+  search_def = tool_def "search" "Search file contents with a regular expression (Rust regex syntax), like ripgrep: .gitignore and .vctxignore respected, hidden files skipped unless hidden=true, binary and denied files never read. Answers path:line:text, at most max_results (default 100)." ([described "pattern" "string" "the regular expression", described "path" "string" "directory or file to search (default: the working directory)", described "include" "string" "only files matching this glob (a glob without / matches the file name)", described "max_results" "integer" "most matching lines (default 100, at most 1000)", described "ignore_case" "boolean" "case-insensitive", described "fixed_strings" "boolean" "the pattern is a literal string", described "hidden" "boolean" "include hidden files", described "ast" "boolean" "pattern is code, matched on its structure (Rust, Voltaic, Nix, Python, Lua, shell): $X one node, $$$ any run, the same $X twice the same text; layout and comments ignored"].to_vec ()) $ ["pattern"].to_vec ()
   tree_def   = tool_def "tree" "The layout of a directory, depth levels deep (default 3), directories marked with /. .gitignore respected; denied entries left out." ([described "path" "string" "the directory (default: the working directory)", described "depth" "integer" "levels (default 3, at most 12)", prop "hidden" "boolean", prop "show_hidden" "boolean"].to_vec ()) $ Vec::new ()
   glob_def   = tool_def "glob" "Paths under a directory matching a glob: *.rs matches file names anywhere, src/**/*.rs matches paths under the directory. .gitignore and .vctxignore respected; denied paths left out." ([described "pattern" "string" "the glob", described "path" "string" "the directory (default: the working directory)", prop "hidden" "boolean"].to_vec ()) $ ["pattern"].to_vec ()
-  [read_def, search_def, tree_def, glob_def, index_def (), symbols_def (), uses_def (), deps_def (), impact_def ()].to_vec ()
+  [read_def, search_def, tree_def, glob_def, index_def (), symbols_def (), uses_def (), deps_def (), impact_def (), map_def ()].to_vec ()
 
 @cfg test
 import std::fs
@@ -502,9 +516,9 @@ test "outside the roots is refused; an unknown tool is an error"
   assert! \-> (call (&srv) "read" $ &args_of "{{\"path\": \"/etc/hostname\"}}").text.contains "outside the allowed roots"
   assert! \-> (call (&srv) "shell" $ &args_of "{{\"command\": \"id\"}}").error
 
-test "nine tools, no more: only index writes, and only its own store; nothing runs commands or connects"
+test "ten tools, no more: only index writes, and only its own store; nothing runs commands or connects"
   names    = ((definitions ()).iter ().map (\d -> (d["name"].as_str ().unwrap_or "").to_string ())).collect () : Vec String
-  expected = (["read", "search", "tree", "glob", "index", "symbols", "uses", "deps", "impact"].to_vec ().into_iter ().map (\s -> s.to_string ())).collect () : Vec String
+  expected = (["read", "search", "tree", "glob", "index", "symbols", "uses", "deps", "impact", "map"].to_vec ().into_iter ().map (\s -> s.to_string ())).collect () : Vec String
   assert_eq! \-> names \-> expected
   writers = (((definitions ()).iter ().filter (\d -> d["annotations"]["readOnlyHint"] != true)).map (\d -> (d["name"].as_str ().unwrap_or "").to_string ())).collect () : Vec String
   assert_eq! \-> writers \-> ["index".to_string ()].to_vec ()
@@ -585,3 +599,28 @@ test "the index goes through the policy: a denied file is never indexed, a denie
   held_back = (((lines.iter ().filter (\l -> l["tool"] == "index" && l["decision"] == "refused")).flat_map (\l -> l["paths"].as_array ().cloned ().unwrap_or_default ())).filter_map (\p -> p.as_str ().map (\s -> s.to_string ()))).collect () : Vec String
   assert! \-> held_back.iter ().any (\p -> p.ends_with "/private") \-> "{held_back.join ", "}"
   assert! \-> lines.iter ().any (\l -> l["tool"] == "impact" && l["decision"] == "refused")
+
+test "map: refused without an index or when stale, says the index age, keeps to the budget and the policy"
+  (srv, root) = indexed "tools-map"
+  none        = call (&srv) "map" $ &args_of "{{}}"
+  assert! \-> none.error && none.text.contains "no code index" \-> "{none.text}"
+  call (&srv) "index" $ &args_of "{{}}"
+  m = call (&srv) "map" $ &args_of "{{\"budget_tokens\": 1500}}"
+  assert! \-> !m.error && m.text.starts_with "[index " && m.text.contains "old, current]\nmap of .: 9 files" && m.text.contains "src/policy.vlt: fn verdict:2" \-> "{m.text}"
+  sub = call (&srv) "map" $ &args_of "{{\"path\": \"nix\"}}"
+  assert! \-> sub.text.contains "map of nix: 2 files" \-> "{sub.text}"
+  denied = call (&srv) "map" $ &args_of "{{\"path\": \".env\"}}"
+  assert! \-> denied.error && denied.text.contains "refused by vctx policy" \-> "{denied.text}"
+  (std::fs::write (&"{root}/src/tools.vlt") "export judged : u8 -> u8\njudged a = a\n").ok ()
+  stale = call (&srv) "map" $ &args_of "{{}}"
+  assert! \-> stale.error && stale.text.contains "is stale" \-> "{stale.text}"
+
+test "search with ast=true over MCP: structural hits, denied files never read"
+  (srv, _) = scratch "ast"
+  hit      = call (&srv) "search" $ &args_of "{{\"pattern\": \"fn $F() {{ $$$ }}\", \"ast\": true}}"
+  want     = "src/main.rs:1:fn main() {{ run(); }}\nsrc/main.rs:5:fn run() {{}}\n[2 matches in 1 files]\n"
+  assert! \-> !hit.error && hit.text.starts_with want \-> "{hit.text}"
+  bad = call (&srv) "search" $ &args_of "{{\"pattern\": \"fn (\", \"ast\": true}}"
+  assert! \-> bad.error && bad.text.contains "brackets do not balance" \-> "{bad.text}"
+  key = call (&srv) "search" $ &args_of "{{\"pattern\": \"API_KEY = $V\", \"ast\": true, \"path\": \"~\", \"hidden\": true}}"
+  assert! \-> !key.text.contains "sk-1" \-> "{key.text}"

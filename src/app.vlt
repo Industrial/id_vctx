@@ -4,7 +4,7 @@
 --   vctx check PATH…    the policy's decision on each path (exit 1 if any is refused)
 --   vctx policy         the deny globs and roots in force, one per line
 --   vctx index          build or refresh the code index of the work tree here (#661)
---   vctx read|search|tree|glob|symbols|uses|deps|impact …
+--   vctx read|search|tree|glob|symbols|uses|deps|impact|map …
 --                       the MCP tools from a shell (#662, cli.vlt)
 --   vctx export read-rules|sandbox
 --                       the built-in globs for Claude Code's settings (#660)

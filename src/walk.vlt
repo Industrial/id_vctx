@@ -232,6 +232,8 @@ pub data Search
   pub ignore_case bool
   pub fixed       bool
   pub reach       Reach
+  -- The pattern is structural (ast.vlt), not a regular expression.
+  pub ast         bool
 
 matcher_of : &str -> bool -> Result GlobMatcher String
 matcher_of g nocase = ((((GlobBuilder::new g).literal_separator true).case_insensitive nocase).build ().map (\x -> x.compile_matcher ())).map_err (\e -> "glob {g}: {e}")
@@ -280,10 +282,52 @@ regex_of pattern fixed nocase =
     | _     = pattern.to_string ()
   (((RegexBuilder::new $ &pat).case_insensitive nocase).size_limit 10485760).build ().map_err (\e -> "pattern: {e}")
 
+-- What a search looks for: a regular expression, or a structural pattern
+-- compiled for each language it reads in.
+data Finder
+  re  (Option regex::Regex)
+  ast (Vec (String, Vec crate::ast::Node))
+
+finder_of : &Search -> Result Finder String
+finder_of s =
+  | s.ast = Ok $ Finder {
+    re = None,
+    ast = (crate::ast::compiled_all $ &s.pattern)?,
+  }
+  | _     = Ok $ Finder {
+    re = Some (regex_of (&s.pattern) s.fixed s.ignore_case)?,
+    ast = Vec::new (),
+  }
+
+-- The language a structural search reads a file in: the index's, and a `bin/`
+-- file only when it is a shell script.
+pub ast_lang : &str -> &str -> Option String
+ast_lang path text =
+  l      = crate::lang::lang_of path
+  script = path.ends_with ".sh" || path.ends_with ".bash" || (text.lines ().next ().map (\f -> f.starts_with "#!" && f.contains "sh")).unwrap_or false
+  | l == Some "shell" && !script = None
+  | _                            = l.map (\x -> x.to_string ())
+
+-- One file's hits: line number and text; whether a structural match was cut
+-- short, and whether the file was searched at all (a structural search skips
+-- languages it does not read).
+hits_in : &Finder -> &str -> &str -> (Vec (usize, String), bool, bool)
+hits_in f path text =
+  | &f.re is Some re = ((((text.lines ().enumerate ()).filter (\il -> re.is_match il.1)).map (\il -> (il.0 + 1, clip il.1))).collect (), false, true)
+  | &f.re is None    =
+    lang = ast_lang path text
+    pats = lang.and_then (\l -> f.ast.iter ().find (\a -> a.0 == l))
+    | pats is Some a =
+      | crate::ast::may_match (&crate::ast::anchors (&a.1)) text =
+        (found, cut) = crate::ast::matches_in (&a.0) (&a.1) text
+        ((found.into_iter ().map (\h -> (h.0, clip (&h.1)))).collect (), cut, true)
+      | _                                                        = (Vec::new (), false, true)
+    | _              = (Vec::new (), false, false)
+
 -- Lines under `root` that match, as `path:line:text`, at most `max_results`.
 pub search : &Policy -> &str -> &str -> &Search -> Result Found String
 search p cwd root s =
-  re = (regex_of (&s.pattern) s.fixed s.ignore_case)?
+  finder = (finder_of s)?
   inc =
     | &s.include is Some g = Some (matcher_of g false)?
     | &s.include is None   = None
@@ -293,6 +337,8 @@ search p cwd root s =
   mut files  = 0 : usize
   mut large  = 0 : usize
   mut binary = 0 : usize
+  mut parsed = 0 : usize
+  mut cuts   = 0 : usize
   mut full   = false
   mut it = (walker p cwd root (&s.reach) $ log.clone ())?
   loop
@@ -311,13 +357,18 @@ search p cwd root s =
           | content == Content::Binary = binary += 1
 
           | &content is Content::Plain text =
+            (found, cut, seen) = hits_in (&finder) (&path) text
+            | cut =
+              cuts += 1
+
+            | seen =
+              parsed += 1
             mut matched = false
-            mut it1 = text.lines ().enumerate ().into_iter ()
+            mut it1 = found.into_iter ()
             loop
-              Some il = it1.next () else break
-              (i, line) = il
-              | !full && re.is_match line =
-                out.push_str (&"{rel}:{i + 1}:{clip line}\n")
+              Some h = it1.next () else break
+              | !full =
+                out.push_str (&"{rel}:{h.0}:{h.1}\n")
                 hits += 1
                 matched := true
                 | hits >= s.max_results =
@@ -338,8 +389,12 @@ search p cwd root s =
   binaries =
     | binary > 0 && s.reach.all = "[{binary} binary files not searched]\n"
     | _                         = String::new ()
+  structural =
+    | s.ast && parsed == 0 = "[ast: no Rust, Voltaic, Nix, Python, Lua or shell file was searched]\n".to_string ()
+    | cuts > 0             = "[{cuts} files cut short: the pattern backtracks too far; make it more specific]\n"
+    | _                    = String::new ()
   Ok $ Found {
-    text = "{out}{summary}{sizes}{binaries}{left_note cwd (&left) s.reach.all}",
+    text = "{out}{summary}{structural}{sizes}{binaries}{left_note cwd (&left) s.reach.all}",
     held = left.held,
     hits,
   }
@@ -458,6 +513,7 @@ asked pattern = Search {
   ignore_case = false,
   fixed = false,
   reach = reach true None,
+  ast = false,
 }
 
 @cfg test
@@ -588,3 +644,30 @@ test "reach: `all` sees what .gitignore hides; ripgrep globs and types; binary f
     ...asked "token"
   }
   assert! \-> (search (&p) (&root) (&root) $ &bad).is_err ()
+
+test "search with ast: structural matches as path:line:text, through the same policy"
+  (p, root) = project "ast"
+  fns = Search {
+    ast = true,
+    ...asked "fn $F($$$) {{ $$$ }}"
+  }
+  found = (search (&p) (&root) (&root) $ &fns).expect "search"
+  main  = "src/main.rs:1:fn main() {{ let token = 1; }}\n"
+  lib   = "src/deep/lib.rs:1:fn token() {{}}\n"
+  assert! \-> found.text.contains main && found.text.contains lib && found.hits == 2 \-> "{found.text}"
+  assert! \-> !found.text.contains "hunter2" && found.held.iter ().any (\s -> s.ends_with "/.env")
+  none = (search (&p) (&root) (&root) $ &Search {
+    ast = true,
+    ...asked "token($X)"
+  }).expect "search"
+  assert! \-> none.hits == 0 && none.text.starts_with "no matches\n" \-> "{none.text}"
+  assert! \-> (search (&p) (&root) (&root) $ &Search {
+    ast = true,
+    ...asked "f("
+  }).is_err ()
+  (fs::write (&"{root}/src/notes.txt") "fn main() {{}}\n").ok ()
+  txt = (search (&p) (&"{root}/src") (&"{root}/src/notes.txt") $ &Search {
+    ast = true,
+    ...asked "fn main()"
+  }).expect "search"
+  assert! \-> txt.text.contains "[ast: no Rust" \-> "{txt.text}"
