@@ -112,7 +112,11 @@ with_root p root =
 -- A policy file (JSON): `{"deny": [globs added to the built-in ones], "roots": [replaces the default roots]}`.
 -- Unknown keys are refused, so a typo is not a silently ignored rule.
 pub from_json : &str -> &str -> Result Policy String
-from_json home text =
+from_json home text = from_json_adding home text $ &Vec::new ()
+
+-- A policy file's policy, with `more` deny globs added (app.vlt: the audit log).
+pub from_json_adding : &str -> &str -> &[String] -> Result Policy String
+from_json_adding home text more =
   v       = ((serde_json::from_str text).map_err (\e -> "policy file: {e}"))? : Value
   obj     = (v.as_object ().ok_or ("policy file: not a JSON object".to_string ()))?
   unknown = (obj.keys ().filter (\k -> k.as_str () != "deny" && k.as_str () != "roots")).cloned ().collect () : Vec String
@@ -124,7 +128,8 @@ from_json home text =
   roots =
     | obj.get "roots" is None   = builtin_roots ()
     | obj.get "roots" is Some r = (strings_of $ Some r)?
-  build home (&roots) $ &extra
+  all = (extra.into_iter ().chain (more.iter ().cloned ())).collect () : Vec String
+  build home (&roots) $ &all
 
 strings_of : Option (&Value) -> Result (Vec String) String
 strings_of v =

@@ -33,8 +33,8 @@ import std::sync::Arc
 import id_effect::{Effect, HNil, Never, Schedule, sync}
 
 import crate::mcp::respond
-import crate::policy::{Policy, Verdict, build, builtin_roots, from_json, refusal, verdict, with_root}
-import crate::tools::{Server, call, server_of, with_cache}
+import crate::policy::{Policy, Verdict, build, builtin_roots, from_json_adding, refusal, verdict, with_root}
+import crate::tools::{Server, bare_of, call, server_of, with_cache}
 
 pub const USAGE : &str = "usage: vctx [mcp]          the MCP server on stdio\n       vctx check PATH...  the policy's decision on each path\n       vctx policy         the deny globs and roots in force\n       vctx index          build or refresh the code index of the work tree here\n       vctx export read-rules|sandbox\n                           the built-in globs as Claude Code deny rules / sandbox entries\n       vctx hook pre-tool-use [--rewrite]\n                           Claude Code's PreToolUse hook (JSON on stdin); --rewrite turns plain reads in Bash into vctx\n       vctx hook post-tool-use | pre-compact\n                           one line for an unchanged native re-read; forget the session's reads"
 
@@ -48,19 +48,19 @@ policy_file home =
     | env_of "XDG_CONFIG_HOME" is Some c = "{c}/vctx/policy.json"
     | env_of "XDG_CONFIG_HOME" is None   = "{home}/.config/vctx/policy.json"
 
--- The policy in force for a session in `cwd`, with the audit log denied too.
+-- The policy in force for a session in `cwd`, with the audit log denied too:
+-- built-ins plus the file's globs plus the log, compiled once (every hook call
+-- loads it).
 pub loaded : &str -> &str -> &str -> Result Policy String
 loaded home cwd audit =
   file = policy_file home
+  log  = ([audit.to_string ()].to_vec ().into_iter ().filter (\d -> !d.is_empty ())).collect () : Vec String
   base =
     | (std::path::Path::new $ &file).exists () =
       text = ((std::fs::read_to_string $ &file).map_err (\e -> "{file}: {e}"))?
-      (from_json home (&text))?
-    | _                                        = (build home (&builtin_roots ()) (&Vec::new ()))?
-  extra = ((base.deny.clone ().into_iter ().chain ([audit.to_string ()].to_vec ())).filter (\d -> !d.is_empty ())).collect () : Vec String
-  -- Rebuilt with the audit log added: built-ins plus the file's globs plus the log.
-  again = (build home (&base.roots) (&extra))?
-  Ok $ with_root again cwd
+      (from_json_adding home (&text) (&log))?
+    | _                                        = (build home (&builtin_roots ()) (&log))?
+  Ok $ with_root base cwd
 
 -- One step of the server: read a line, answer it, go on unless stdin ended.
 step : Arc Server -> Effect bool Never HNil
@@ -83,10 +83,11 @@ one_line srv =
         handle.flush ().ok ()
       true
 
--- The server: `step`, repeated while stdin is open.
+-- The server: `step`, repeated while stdin is open. Its answers are bare
+-- (no header repeating the path or range asked for).
 pub serve : Server -> Effect u64 Never HNil
 serve srv =
-  shared = Arc::new srv
+  shared = Arc::new $ bare_of srv
   Effect::repeat (move \-> step $ shared.clone ()) ((Schedule::forever ()).while_input (\more -> *more))
 
 home_and_cwd : Result (String, String) String
