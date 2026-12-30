@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 - 2026-12-30
+
+### Features
+
+- feat: map (ranked repo outline) and search --ast (structural patterns) (#1) (9b6e31e)
+
 ## 0.1.0 - 2026-12-28
 
 First version in its own repository: extracted from
