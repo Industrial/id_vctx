@@ -45,6 +45,7 @@ voltaic!(audit);
 voltaic!(view);
 voltaic!(walk);
 voltaic!(lang);
+voltaic!(ast);
 voltaic!(index);
 voltaic!(tools);
 voltaic!(shell);

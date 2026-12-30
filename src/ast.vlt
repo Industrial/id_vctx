@@ -1,0 +1,658 @@
+-- Structural search (`search` with ast=true, #1063): a pattern is code with
+-- metavariables, as in ast-grep, matched on the shape of the code rather than
+-- on its characters. Pure: a language, a pattern and a text in, matches out.
+--
+-- The tree is the one the index's languages share: tokens (identifiers,
+-- numbers, strings, operators) with brackets — ( ) [ ] { } — nesting them into
+-- groups. Whitespace and comments are not tokens, so layout never matters. In a
+-- pattern:
+--
+--   $X     one node: a token or a whole bracketed group
+--   $$$    any run of nodes, none included ($$$ARGS names it)
+--   $_     one node, not bound
+--
+-- The same name twice must be the same text (`$A == $A`). A pattern matches a
+-- run of sibling nodes; inside a group it must cover the whole group, so
+-- `f($X)` is a call with one argument. A `$$$` at the very end of a pattern
+-- takes the rest of the line. Matches do not overlap; the outer one is reported.
+
+-- A token, or a bracketed group (`text` is the opening bracket, `kids` the
+-- inside). In a pattern a token can also be a "meta" ($X) or a "multi" ($$$).
+@derive Debug Clone PartialEq Eq
+pub data Node
+  pub kind    String
+  pub text    String
+  pub line    usize
+  pub line_to usize
+  pub from    usize
+  pub to      usize
+  pub kids    (Vec Node)
+
+-- Steps a match may take in one file before it gives up (a pattern with many
+-- $$$ can backtrack a long way).
+pub const MAX_STEPS : usize = 2000000
+
+-- The languages a pattern can be matched in: the ones the index parses.
+pub langs : Vec (&'static str)
+langs = ["rust", "voltaic", "nix", "python", "lua", "shell"].to_vec ()
+
+-- What a match is doing: the names bound so far, and the steps left.
+data State
+  binds (Vec (String, String))
+  steps usize
+
+at : &[char] -> usize -> char
+at cs i = (cs.get i).copied ().unwrap_or '\u{0}'
+
+kept : &[char] -> usize -> usize -> String
+kept cs from to =
+  mut out = String::new ()
+  mut k   = from
+  loop
+    | !(k < to && k < cs.len ()) =
+      break
+    out.push cs[k]
+    k := 1 + k
+  out
+
+newlines : &[char] -> usize -> usize -> usize
+newlines cs from to =
+  mut n = 0 : usize
+  mut k = from
+  loop
+    | !(k < to && k < cs.len ()) =
+      break
+
+    | cs[k] == '\n' =
+      n := 1 + n
+    k := 1 + k
+  n
+
+-- Where the line holding `i` ends (the newline itself is left).
+line_end : &[char] -> usize -> usize
+line_end cs i =
+  mut j = i
+  loop
+    | !(j < cs.len () && cs[j] != '\n') =
+      break
+    j := 1 + j
+  j
+
+-- The first `close` at or after `i`, and the index after it (or the end).
+past : &[char] -> usize -> &str -> usize
+past cs i close =
+  want = close.chars ().collect () : Vec char
+  mut j    = i
+  mut done = None : Option usize
+  loop
+    | done.is_some () || j >= cs.len () =
+      break
+
+    | starts cs j (&want) =
+      done := Some (j + want.len ())
+    j := 1 + j
+  done.unwrap_or (cs.len ())
+
+starts : &[char] -> usize -> &[char] -> bool
+starts cs i want =
+  mut ok = true
+  mut k  = 0 : usize
+  loop
+    | !(ok && k < want.len ()) =
+      break
+
+    | at cs (i + k) != want[k] =
+      ok := false
+    k := 1 + k
+  ok
+
+starts_str : &[char] -> usize -> &str -> bool
+starts_str cs i s = starts cs i $ &(s.chars ().collect () : Vec char)
+
+-- Where a comment starting at `i` ends, if one starts there.
+comment_end : &str -> &[char] -> usize -> Option usize
+comment_end lang cs i =
+  c     = cs[i]
+  prev  =
+    | i == 0 = ' '
+    | _      = cs[i - 1]
+  slash = lang == "rust" || lang == "nix"
+  dash  = lang == "voltaic" || lang == "lua"
+  hash  = (lang == "nix" || lang == "python") && c == '#'
+  sharp = lang == "shell" && c == '#' && (prev.is_whitespace () || prev == ';' || prev == '|' || prev == '&' || prev == '(')
+  line  = lang == "rust" && starts_str cs i "//" || dash && starts_str cs i "--" || hash || sharp
+  | slash && starts_str cs i "/*"                 = Some $ past cs (i + 2) "*/"
+  | lang == "lua" && starts_str cs i "--[["       = Some $ past cs (i + 4) "]]"
+  | line                                          = Some $ line_end cs i
+  | _                                             = None
+
+-- After a string opened by `quote` at `i`, backslash escapes allowed.
+quoted_end : &[char] -> usize -> char -> bool -> usize
+quoted_end cs i quote escapes =
+  mut j    = i + 1
+  mut done = None : Option usize
+  loop
+    | done.is_some () || j >= cs.len () =
+      break
+
+    | escapes && cs[j] == '\\' =
+      j := 2 + j
+    | cs[j] == quote           =
+      done := Some (j + 1)
+    | _                        =
+      j := 1 + j
+  done.unwrap_or (cs.len ())
+
+-- A string or char literal starting with `"` or `'` at `i`, or a lone quote.
+string_end : &str -> &[char] -> usize -> usize
+string_end lang cs i =
+  c      = cs[i]
+  triple = (lang == "python" || lang == "voltaic" && c == '"') && at cs (i + 1) == c && at cs (i + 2) == c
+  | triple                                       = past cs (i + 3) $ &(c.to_string ().repeat 3)
+  | c == '"'                                     = quoted_end cs i '"' true
+  | lang == "python" || lang == "lua"            = quoted_end cs i '\'' true
+  | lang == "shell"                              = quoted_end cs i '\'' false
+  | lang == "nix" && at cs (i + 1) == '\''       = nix_indented_end cs (i + 2)
+  | (lang == "rust" || lang == "voltaic") && at cs (i + 1) == '\\' = quoted_end cs i '\'' true
+  | (lang == "rust" || lang == "voltaic") && at cs (i + 2) == '\'' = i + 3
+  | lang == "rust"                               = ident_end lang cs (i + 1)
+  | _                                            = i + 1
+
+-- The end of a Nix '' string whose text starts at `i` ('' followed by ', $ or \ is an escape).
+nix_indented_end : &[char] -> usize -> usize
+nix_indented_end cs i =
+  mut j    = i
+  mut done = None : Option usize
+  loop
+    | done.is_some () || j >= cs.len () =
+      break
+
+    | cs[j] == '\'' && at cs (j + 1) == '\'' =
+      after = at cs (j + 2)
+      | after == '\'' || after == '$' || after == '\\' =
+        j := 3 + j
+      | _                                              =
+        done := Some (j + 2)
+    | _                                      =
+      j := 1 + j
+  done.unwrap_or (cs.len ())
+
+-- A Rust raw string (r"…", r#"…"#, br"…") starting at `i`: where it ends.
+raw_end : &str -> &[char] -> usize -> Option usize
+raw_end lang cs i =
+  | lang != "rust" = None
+  | _              =
+    lead =
+      | cs[i] == 'b' && at cs (i + 1) == 'r' = i + 2
+      | cs[i] == 'r'                         = i + 1
+      | _                                    = 0
+    | lead == 0 = None
+    | _         =
+      mut j = lead
+      loop
+        | at cs j != '#' =
+          break
+        j := 1 + j
+      hashes = j - lead
+      | at cs j != '"' = None
+      | _              =
+        mut close = "\"".to_string ()
+        close.push_str (&"#".repeat hashes)
+        Some $ past cs (j + 1) (&close)
+
+ident_char : &str -> char -> bool
+ident_char lang c = c.is_alphanumeric () || c == '_' || (c == '\'' && (lang == "voltaic" || lang == "nix")) || (c == '-' && (lang == "nix" || lang == "shell"))
+
+ident_end : &str -> &[char] -> usize -> usize
+ident_end lang cs i =
+  mut j = i
+  loop
+    -- A Nix attribute path (cfg.enable, lib.mkIf) is one name.
+    dotted = lang == "nix" && at cs j == '.' && ((at cs (j + 1)).is_alphabetic () || at cs (j + 1) == '_')
+    | !(j < cs.len () && (ident_char lang cs[j] || dotted)) =
+      break
+    j := 1 + j
+  j
+
+number_end : &[char] -> usize -> usize
+number_end cs i =
+  mut j = i + 1
+  loop
+    c = at cs j
+    | !(c.is_alphanumeric () || c == '_' || c == '.' && (at cs (j + 1)).is_ascii_digit ()) =
+      break
+    j := 1 + j
+  j
+
+-- A metavariable's name: upper-case letters, digits and _.
+name_end : &[char] -> usize -> usize
+name_end cs i =
+  mut j = i
+  loop
+    c = at cs j
+    | !(c.is_ascii_uppercase () || c.is_ascii_digit () || c == '_') =
+      break
+    j := 1 + j
+  j
+
+-- Operators kept whole, longest first.
+operators : Vec (&'static str)
+operators = ["...", "->", "=>", "::", "==", "!=", "<=", ">=", "&&", "||", "++", "..", ":=", "<-", "|>", "//", "**", "+=", "-=", "*=", "/=", "$(", "${{"].to_vec ()
+
+punct_end : &[char] -> usize -> usize
+punct_end cs i =
+  ops = operators ()
+  hit = ops.iter ().find (\o -> starts_str cs i o)
+  | hit is Some o = i + o.chars ().count ()
+  | _             = i + 1
+
+-- The token at `i` (not whitespace, not a comment): where it ends, and its kind.
+token_end : &str -> &[char] -> usize -> bool -> (usize, &'static str)
+token_end lang cs i pattern =
+  c = cs[i]
+  d = at cs (i + 1)
+  | pattern && c == '$' && d == '$' && at cs (i + 2) == '$' = (name_end cs (i + 3), "multi")
+  | pattern && c == '$' && (d.is_ascii_uppercase () || d == '_') = (name_end cs (i + 1), "meta")
+  | raw_end lang cs i is Some j                             = (j, "tok")
+  | c == '"' || c == '\''                                   = ((string_end lang cs i).max (i + 1), "tok")
+  | c.is_ascii_digit ()                                     = (number_end cs i, "tok")
+  | c.is_alphabetic () || c == '_'                          = (ident_end lang cs i, "tok")
+  | _                                                       = (punct_end cs i, "tok")
+
+-- The tokens of `text` in `lang`, in order; `pattern` reads metavariables.
+pub tokens : &str -> &[char] -> bool -> Vec Node
+tokens lang cs pattern =
+  n        = cs.len ()
+  mut out  = Vec::new () : Vec Node
+  mut i    = 0 : usize
+  mut line = 1 : usize
+  loop
+    | !(i < n) =
+      break
+    c = cs[i]
+    | c == '\n'                         =
+      line := 1 + line
+      i := 1 + i
+    | c.is_whitespace ()                =
+      i := 1 + i
+    | comment_end lang cs i is Some j   =
+      line := line + newlines cs i j
+      i := j
+    | _                                 =
+      (j, kind) = token_end lang cs i pattern
+      last      = line + newlines cs i j
+      out.push (Node {
+        kind = kind.to_string (),
+        text = kept cs i j,
+        line,
+        line_to = last,
+        from = i,
+        to = j,
+        kids = Vec::new (),
+      })
+      line := last
+      i := j
+  out
+
+close_of : &str -> &str
+close_of open =
+  | open == "(" || open == "$(" = ")"
+  | open == "["                 = "]"
+  | open == "{{" || open == "${{" = "}}"
+  | _                           = ""
+
+-- `node` added to the innermost open group, or to the top.
+attach : &mut [Node] -> &mut Vec Node -> Node -> ()
+attach stack top node =
+  | stack.last_mut () is Some g = g.kids.push node
+  | _                           = top.push node
+  ()
+
+-- Tokens nested into groups by their brackets, and whether every bracket
+-- closed in order. A stray closing bracket stays a token; one that closes an
+-- outer group closes the inner ones with it.
+pub tree_of : Vec Node -> (Vec Node, bool)
+tree_of toks =
+  mut stack    = Vec::new () : Vec Node
+  mut top      = Vec::new () : Vec Node
+  mut balanced = true
+  mut it = toks.into_iter ()
+  loop
+    Some t = it.next () else break
+    opens = t.kind == "tok" && !(close_of (&t.text)).is_empty ()
+    shut  = t.kind == "tok" && (t.text == ")" || t.text == "]" || t.text == "}}")
+    depth = (stack.iter ().rposition (\g -> close_of (&g.text) == t.text)).map (\k -> k + 1)
+    | opens                   =
+      stack.push (Node {
+        kind = "group".to_string (),
+        ...t
+      })
+    | shut && depth.is_some () =
+      want = depth.unwrap_or 0
+      | stack.len () > want =
+        balanced := false
+      loop
+        | stack.len () < want =
+          break
+        mut g = (stack.pop ()).expect "an open group"
+        | stack.len () + 1 == want =
+          g.line_to := t.line_to
+          g.to := t.to
+        attach (&mut stack) (&mut top) g
+    | _                       =
+      | shut =
+        balanced := false
+      attach (&mut stack) (&mut top) t
+  | !stack.is_empty () =
+    balanced := false
+  loop
+    Some g = stack.pop () else break
+    attach (&mut stack) (&mut top) g
+  (top, balanced)
+
+-- The text a node stands for, token by token (layout and comments dropped).
+key_of : &Node -> String
+key_of node =
+  | node.kind == "group" =
+    inner = keys_between (&node.kids) 0 (node.kids.len ())
+    "{node.text}{inner}{close_of (&node.text)}"
+  | _                    = node.text.clone ()
+
+keys_between : &[Node] -> usize -> usize -> String
+keys_between nodes a b =
+  mut out = Vec::new () : Vec String
+  mut k   = a
+  loop
+    | !(k < b && k < nodes.len ()) =
+      break
+    out.push (key_of $ &nodes[k])
+    k := 1 + k
+  out.join " "
+
+anonymous : &str -> bool
+anonymous name = name == "$_" || name == "$$$"
+
+-- Whether `name` may stand for `key`: free (now bound to it) or bound to it already.
+bound : &mut State -> &str -> String -> bool
+bound st name key =
+  prior = (st.binds.iter ().find (\b -> b.0 == name)).map (\b -> b.1.clone ())
+  | prior is Some k = k == key
+  | _               =
+    st.binds.push (name.to_string (), key)
+    true
+
+-- `pats[pi..]` matched against `nodes` from `ni`: where the match ends. Anchored:
+-- it must take every node to the end (the inside of a group).
+match_seq : &[Node] -> &[Node] -> usize -> usize -> bool -> &mut State -> Option usize
+match_seq pats nodes pi ni anchored st =
+  | st.steps == 0     = None
+  | pi == pats.len () =
+    st.steps := st.steps - 1
+    | anchored && ni != nodes.len () = None
+    | _                              = Some ni
+  | _                 =
+    st.steps := st.steps - 1
+    | pats[pi].kind == "multi" = multi_at pats nodes pi ni anchored st
+    | ni >= nodes.len ()       = None
+    | _                        = one_at pats nodes pi ni anchored st
+
+one_at : &[Node] -> &[Node] -> usize -> usize -> bool -> &mut State -> Option usize
+one_at pats nodes pi ni anchored st =
+  p    = &pats[pi]
+  node = &nodes[ni]
+  mark = st.binds.len ()
+  ok =
+    | p.kind == "group" = node.kind == "group" && node.text == p.text && (match_seq (&p.kids) (&node.kids) 0 0 true st).is_some ()
+    | _                 = node.kind == "tok" && node.text == p.text
+  rest =
+    | p.kind == "meta" = meta_at pats nodes pi ni anchored st
+    | ok               = match_seq pats nodes (pi + 1) (ni + 1) anchored st
+    | _                = None
+  | rest.is_none () = st.binds.truncate mark
+  rest
+
+-- A $X: one node, with the bracket groups that follow it on the same line (a
+-- call, an index) as one expression: as many as the rest of the pattern allows.
+meta_at : &[Node] -> &[Node] -> usize -> usize -> bool -> &mut State -> Option usize
+meta_at pats nodes pi ni anchored st =
+  p           = &pats[pi]
+  mark        = st.binds.len ()
+  mut longest = ni + 1
+  loop
+    | !(longest < nodes.len () && nodes[longest].kind == "group" && nodes[longest].line == nodes[longest - 1].line_to) =
+      break
+    longest := 1 + longest
+  mut k     = longest
+  mut found = None : Option usize
+  loop
+    | found.is_some () || k <= ni || st.steps == 0 =
+      break
+    | anonymous (&p.text) || bound st (&p.text) (keys_between nodes ni k) =
+      found := match_seq pats nodes (pi + 1) k anchored st
+
+    | found.is_none () =
+      st.binds.truncate mark
+    k := k - 1
+  found
+
+-- A `$$$`: as few nodes as let the rest match; at the very end of a top-level
+-- pattern, the rest of the line.
+multi_at : &[Node] -> &[Node] -> usize -> usize -> bool -> &mut State -> Option usize
+multi_at pats nodes pi ni anchored st =
+  p    = &pats[pi]
+  mark = st.binds.len ()
+  | pi + 1 == pats.len () && !anchored =
+    line = (ni.checked_sub 1).map_or 0 (\k -> nodes[k].line_to)
+    mut e = ni
+    loop
+      | !(e < nodes.len () && nodes[e].line <= line) =
+        break
+      e := 1 + e
+    | anonymous (&p.text) || bound st (&p.text) (keys_between nodes ni e) = Some e
+    | _                                                                    = None
+  | _                                  =
+    mut k     = ni
+    mut found = None : Option usize
+    loop
+      | found.is_some () || k > nodes.len () || st.steps == 0 =
+        break
+      | anonymous (&p.text) || bound st (&p.text) (keys_between nodes ni k) =
+        found := match_seq pats nodes (pi + 1) k anchored st
+
+      | found.is_none () =
+        st.binds.truncate mark
+      k := 1 + k
+    found
+
+-- Every match in `nodes` and in the groups inside them: (from, to, line).
+scan_list : &[Node] -> &[Node] -> &mut State -> &mut Vec (usize, usize, usize) -> ()
+scan_list pats nodes st out =
+  mut i = 0 : usize
+  loop
+    | !(i < nodes.len ()) || st.steps == 0 =
+      break
+    st.binds.clear ()
+    start = i
+    hit   = (match_seq pats nodes 0 i false st).filter (\e -> *e > start)
+    | hit is Some e =
+      out.push (nodes[i].from, nodes[e - 1].to, nodes[i].line)
+      i := e
+    | _             =
+      | nodes[i].kind == "group" = scan_list pats (&nodes[i].kids) st out
+      i := 1 + i
+  ()
+
+-- A pattern read in `lang`, or why it cannot be one.
+pub compiled : &str -> &str -> Result (Vec Node) String
+compiled lang pattern =
+  cs             = pattern.chars ().collect () : Vec char
+  (nodes, whole) = tree_of $ tokens lang (&cs) true
+  | !whole                                     = Err "ast pattern: its brackets do not balance".to_string ()
+  | nodes.iter ().all (\n -> n.kind == "multi") = Err "ast pattern: it needs code, not only $$$".to_string ()
+  | _                                          = Ok nodes
+
+-- Text on one line: every run of whitespace one space.
+squeezed : &str -> String
+squeezed s = (s.split_whitespace ().collect () : Vec (&str)).join " "
+
+snippet : &[char] -> usize -> usize -> String
+snippet cs a b =
+  raw = kept cs a b
+  squeezed $ &raw
+
+-- The matches of a compiled pattern in `text`: line and matched text, and
+-- whether the step limit cut the search short.
+pub matches_in : &str -> &[Node] -> &str -> (Vec (usize, String), bool)
+matches_in lang pats text =
+  cs         = text.chars ().collect () : Vec char
+  (nodes, _) = tree_of $ tokens lang (&cs) false
+  mut st = State {
+    binds = Vec::new (),
+    steps = MAX_STEPS,
+  }
+  mut spans = Vec::new () : Vec (usize, usize, usize)
+  scan_list pats (&nodes) (&mut st) (&mut spans)
+  found = (spans.iter ().map (\s -> (s.2, snippet (&cs) s.0 s.1))).collect () : Vec (usize, String)
+  (found, st.steps == 0)
+
+-- The pattern's literal tokens of two characters or more: each is a slice of
+-- any text the pattern matches, so a file without one of them cannot match and
+-- is not tokenized at all.
+pub anchors : &[Node] -> Vec String
+anchors pats =
+  mut out = Vec::new () : Vec String
+  mut it = pats.iter ()
+  loop
+    Some p = it.next () else break
+    | p.kind == "group"                                 = out.extend (anchors $ &p.kids)
+    | p.kind == "tok" && p.text.chars ().count () >= 2 = out.push (p.text.clone ())
+  out
+
+-- Whether `text` holds every anchor.
+pub may_match : &[String] -> &str -> bool
+may_match need text = need.iter ().all (\a -> text.contains (a.as_str ()))
+
+-- The pattern compiled for every language it reads in; the first error when none.
+pub compiled_all : &str -> Result (Vec (String, Vec Node)) String
+compiled_all pattern =
+  mut out   = Vec::new () : Vec (String, Vec Node)
+  mut first = None : Option String
+  mut it = (langs ()).into_iter ()
+  loop
+    Some l = it.next () else break
+    c = compiled l pattern
+    | &c is Ok nodes = out.push (l.to_string (), nodes.clone ())
+    | &c is Err why  =
+      | first.is_none () =
+        first := Some why.clone ()
+  | out.is_empty () = Err $ first.unwrap_or_default ()
+  | _               = Ok out
+
+@cfg test
+found : &str -> &str -> &str -> Vec String
+found lang pattern text =
+  pats = (compiled lang pattern).expect "pattern"
+  ((matches_in lang (&pats) text).0.iter ().map (\m -> "{m.0}:{m.1}")).collect ()
+
+@cfg test
+strs : &[&str] -> Vec String
+strs xs = (xs.iter ().map (\x -> x.to_string ())).collect ()
+
+test "rust: a call with its arguments, a repeated name, comments and strings are not code"
+  src  = "fn main() {{\n    // helper(1)\n    let s = \"helper(2)\";\n    helper(a, b);\n    helper (\n      c);\n    x == x;\n    y == z;\n}}\n"
+  both = strs (&["4:helper(a, b)", "5:helper ( c)"])
+  assert_eq! \-> found "rust" "helper($$$)" src \-> both
+  one = strs (&["5:helper ( c)"])
+  assert_eq! \-> found "rust" "helper($X)" src \-> one
+  same = strs (&["7:x == x"])
+  assert_eq! \-> found "rust" "$A == $A" src \-> same
+  assert! \-> (found "rust" "nothing($$$)" src).is_empty ()
+  fns  = found "rust" "fn $NAME($$$) {{ $$$ }}" "fn a(x: u8) {{ x }}\npub fn b() {{}}\nstruct C;\n"
+  want = strs (&["1:fn a(x: u8) {{ x }}", "2:fn b() {{}}"])
+  assert_eq! \-> fns \-> want
+
+test "rust: raw strings, char literals and lifetimes are single tokens"
+  src  = "let a = r#\"unwrap()\"#;\nlet b = '(';\nfn f<'a>(x: &'a str) {{ x.unwrap() }}\n"
+  want = strs (&["3:x.unwrap()"])
+  assert_eq! \-> found "rust" "$X.unwrap()" src \-> want
+  assert! \-> (found "rust" "fn f<'b>($$$)" src).is_empty ()
+
+test "voltaic: a guard arm, the -- comment, primes in names"
+  src  = "-- f (x) here is a comment\nf' : u8 -> u8\nf' x =\n  | x == 0 = g (x)\n  | _      = h x\n"
+  call = strs (&["4:g (x)"])
+  assert_eq! \-> found "voltaic" "g ($X)" src \-> call
+  sig = strs (&["2:f' : u8 -> u8"])
+  assert_eq! \-> found "voltaic" "f' : $$$" src \-> sig
+  assert! \-> (found "voltaic" "f (x)" src).is_empty ()
+
+test "nix: an attribute path is one node, dashed names, '' strings"
+  src  = "{{lib, ...}}: {{\n  # lib.mkIf (comment) x\n  config = lib.mkIf cfg.enable {{ a = 1; }};\n  text = ''lib.mkIf (in a string)'';\n  x-y = 2;\n}}\n"
+  cond = strs (&["3:lib.mkIf cfg.enable {{ a = 1; }}"])
+  assert_eq! \-> found "nix" "lib.mkIf $C {{ $$$ }}" src \-> cond
+  dash = strs (&["5:x-y = 2;"])
+  assert_eq! \-> found "nix" "x-y = $V;" src \-> dash
+  assert! \-> (found "nix" "lib.mkIf ($$$)" src).is_empty ()
+
+test "python: a def's parameters, triple-quoted strings and # comments"
+  src = "def go(a, b):\n    \"\"\"go(x) in a docstring\"\"\"\n    return go(a)  # go(c)\n"
+  def = strs (&["1:def go(a, b):"])
+  assert_eq! \-> found "python" "def $F($$$):" src \-> def
+  call = strs (&["3:go(a)"])
+  assert_eq! \-> found "python" "go($X)" src \-> call
+  assert! \-> (found "python" "go($X, $Y, $Z)" src).is_empty ()
+
+test "lua: local functions, a trailing $$$ takes the line, --[[ ]] comments"
+  src = "--[[ local function hidden() end ]]\nlocal function draw(f, g)\n  frame:Show()\nend\n"
+  fun = strs (&["2:local function draw(f, g)"])
+  assert_eq! \-> found "lua" "local function $F($$$)" src \-> fun
+  meth = strs (&["3:frame:Show()"])
+  assert_eq! \-> found "lua" "$O:Show $$$" src \-> meth
+  assert! \-> (found "lua" "local function hidden($$$)" src).is_empty ()
+
+test "shell: functions, dollar-brace groups, # only as a comment"
+  src = "#!/usr/bin/env bash\nmain() {{\n  x=1\n  echo ${{#x}} # echo ${{y}}\n}}\n"
+  fun = strs (&["2:main() {{ x=1 echo ${{#x}} # echo ${{y}} }}"])
+  assert_eq! \-> found "shell" "$F() {{ $$$ }}" src \-> fun
+  var = strs (&["4:echo ${{#x}}"])
+  assert_eq! \-> found "shell" "echo ${{$$$}}" src \-> var
+  assert! \-> (found "shell" "echo ${{y}}" src).is_empty ()
+
+test "a pattern must balance and hold code; one that reads nowhere is an error"
+  assert! \-> (compiled "rust" "f($X").is_err ()
+  assert! \-> (compiled "rust" "f)").is_err ()
+  assert! \-> (compiled "rust" "$$$").is_err ()
+  assert! \-> (compiled_all "g(]").is_err ()
+  assert_eq! \-> ((compiled_all "f($X)").expect "all").len () \-> 6
+
+test "a pattern that backtracks without end is cut, not hung"
+  args = "a, ".repeat 400
+  text = "f({args}z)\n"
+  pats = (compiled "rust" "f($$$, $$$, $$$, $$$, y)").expect "pattern"
+  (hits, cut) = matches_in "rust" (&pats) (&text)
+  assert! \-> hits.is_empty () && cut
+
+test "anchors: the literal tokens a match must contain, groups included"
+  pats = (compiled "rust" "fn $F(x: u8) {{ helper($$$) }}").expect "pattern"
+  need = anchors (&pats)
+  want = strs (&["fn", "u8", "helper"])
+  assert_eq! \-> need \-> want
+  assert! \-> may_match (&need) "fn a(x: u8) {{ helper(1) }}" && !(may_match (&need) "fn a(x: u8) {{}}")
+
+test "lexing: block comments, escapes, quotes per language, raw strings, early-closed brackets"
+  rs   = "/* f(1)\n   f(2) */\nlet s = \"f(\\\"x)\";\nlet c = '\\n';\nlet r = br\"f(3)\";\nf(42);\nv[f(5)];\ng(a[b) f(6)\n"
+  want = strs (&["6:f(42)", "7:f(5)", "8:f(6)"])
+  assert_eq! \-> found "rust" "f($X)" rs \-> want
+  idx = strs (&["7:v[f(5)]"])
+  assert_eq! \-> found "rust" "v[$X]" rs \-> idx
+  two = strs (&["2:f(2)"])
+  assert_eq! \-> found "python" "f($X)" "x = 'f(1)'\nf(2)\n" \-> two
+  assert_eq! \-> found "shell" "f($X)" "echo 'f(1) \\'\nf(2)\n" \-> two
+  assert_eq! \-> found "nix" "f($X)" "''a ''${{b}} f(1)''\nf(2)\n" \-> two
+  one = strs (&["1:f(1)"])
+  assert_eq! \-> found "nix" "f($X)" "x = a ' f(1)" \-> one
+
+test "named runs: the same $$$NAME twice is the same text, a trailing one too"
+  same = strs (&["1:f(1, 1)"])
+  assert_eq! \-> found "rust" "f($$$A, $$$A)" "f(1, 1)\nf(1, 2)\n" \-> same
+  eq = strs (&["1:x = x"])
+  assert_eq! \-> found "rust" "$$$A = $$$A" "x = x\ny = z\n" \-> eq

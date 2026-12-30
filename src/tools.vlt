@@ -230,6 +230,7 @@ search_tool srv args =
         ignore_case = bool_arg args "ignore_case",
         fixed = bool_arg args "fixed_strings",
         reach = Reach {
+        ast = bool_arg args "ast",
           depth = None,
           ...reach_arg args
         },
