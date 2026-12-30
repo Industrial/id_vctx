@@ -47,6 +47,7 @@ voltaic!(walk);
 voltaic!(lang);
 voltaic!(ast);
 voltaic!(index);
+voltaic!(map);
 voltaic!(tools);
 voltaic!(shell);
 voltaic!(posix);

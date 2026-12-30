@@ -1,4 +1,4 @@
--- The tools from a shell: `vctx read|search|tree|glob|symbols|uses|deps|impact`
+-- The tools from a shell: `vctx read|search|tree|glob|symbols|uses|deps|impact|map`
 -- (#662). Pure: the words of a command line in, the tool call they mean out.
 -- app.vlt runs the call through the same `tools::call` the MCP server uses, so
 -- the policy, the audit line, the caps and the text are the same.
@@ -8,7 +8,7 @@
 
 import serde_json::{Map, Value}
 
-pub const TOOLS : &str = "       vctx read PATH [--lines N-M | --tail N | --signatures]\n       vctx search PATTERN [PATH] [--include GLOB] [-i|--ignore-case] [-F|--fixed] [--max N]\n                   [--hidden] [--no-ignore] [--no-links] [-g|--glob GLOB]... [-t|--type TYPE]... [--no-match-ok]\n       vctx tree [PATH] [--depth N] [--hidden] [--no-ignore]\n       vctx glob PATTERN [PATH] [--kind file|dir] [--depth N] [-i|--ignore-case] [--hidden] [--no-ignore]\n       vctx symbols QUERY [--kind KIND] [--limit N] [--stale]\n       vctx uses NAME [--limit N] [--stale]\n       vctx deps PATH [--stale]\n       vctx impact PATH [--limit N] [--stale]\n                           the MCP tools from a shell; exit 1: a search matched nothing, 2: refused or failed"
+pub const TOOLS : &str = "       vctx read PATH [--lines N-M | --tail N | --signatures]\n       vctx search PATTERN [PATH] [--include GLOB] [-i|--ignore-case] [-F|--fixed] [--max N]\n                   [--hidden] [--no-ignore] [--no-links] [-g|--glob GLOB]... [-t|--type TYPE]... [--no-match-ok] [--ast]\n       vctx tree [PATH] [--depth N] [--hidden] [--no-ignore]\n       vctx glob PATTERN [PATH] [--kind file|dir] [--depth N] [-i|--ignore-case] [--hidden] [--no-ignore]\n       vctx symbols QUERY [--kind KIND] [--limit N] [--stale]\n       vctx uses NAME [--limit N] [--stale]\n       vctx deps PATH [--stale]\n       vctx impact PATH [--limit N] [--stale]\n       vctx map [PATH] [--budget N] [--stale]\n                           the MCP tools from a shell; exit 1: a search matched nothing, 2: refused or failed"
 
 -- A tool call: the tool, its arguments as the MCP tool takes them, and whether
 -- a search that matches nothing is still a success.
@@ -41,6 +41,7 @@ positions "symbols" = Some $ ["query"].to_vec ()
 positions "uses"    = Some $ ["name"].to_vec ()
 positions "deps"    = Some $ ["path"].to_vec ()
 positions "impact"  = Some $ ["path"].to_vec ()
+positions "map"     = Some $ ["path"].to_vec ()
 positions _         = None
 
 pub is_tool : &str -> bool
@@ -50,7 +51,7 @@ flag_of : &str -> &str -> Option Flag
 flag_of tool name =
   walks   = tool == "search" || tool == "tree" || tool == "glob"
   matches = tool == "search" || tool == "glob"
-  indexed = tool == "symbols" || tool == "uses" || tool == "deps" || tool == "impact"
+  indexed = tool == "symbols" || tool == "uses" || tool == "deps" || tool == "impact" || tool == "map"
   | name == "--lines" && tool == "read"                       = Some Flag::Lines
   | name == "--tail" && tool == "read"                        = Some Flag::Tail
   | name == "--signatures" && tool == "read"                  = Some Flag::Outline
@@ -66,7 +67,9 @@ flag_of tool name =
   | name == "--max" && tool == "search"                       = Some $ Flag::Count "max_results"
   | name == "--depth" && (tool == "tree" || tool == "glob")   = Some $ Flag::Count "depth"
   | name == "--kind" && (tool == "glob" || tool == "symbols") = Some $ Flag::Text "kind"
-  | name == "--limit" && indexed && tool != "deps"            = Some $ Flag::Count "limit"
+  | name == "--limit" && indexed && tool != "deps" && tool != "map" = Some $ Flag::Count "limit"
+  | name == "--budget" && tool == "map"                       = Some $ Flag::Count "budget_tokens"
+  | name == "--ast" && tool == "search"                       = Some $ Flag::Switch "ast"
   | name == "--stale" && indexed                              = Some $ Flag::Switch "stale"
   | _                                                         = None
 
@@ -149,7 +152,7 @@ asked_of tool words =
         value = ((inline.or_else (\-> it.next ().cloned ())).ok_or "{name} needs a value")?
         (set (&mut out) (&mut args) name f $ &value)?
   | operands.len () > places.len ()        = Err "vctx {tool} takes at most {places.len ()} arguments: {places.join ", "}"
-  | operands.is_empty () && tool != "tree" = Err "vctx {tool} needs a {places[0]}"
+  | operands.is_empty () && tool != "tree" && tool != "map" = Err "vctx {tool} needs a {places[0]}"
   | _                                      =
     mut it = places.into_iter ().zip operands
     loop
@@ -171,7 +174,7 @@ json : &str -> Value
 json text = (serde_json::from_str text).expect "json"
 
 test "each subcommand is its MCP call"
-  cases = [("read", "a.rs", "{{\"path\": \"a.rs\"}}"), ("read", "a.rs --lines 3-9", "{{\"path\": \"a.rs\", \"mode\": \"lines:3-9\"}}"), ("read", "--tail=5 a.rs", "{{\"path\": \"a.rs\", \"mode\": \"tail:5\"}}"), ("read", "a.rs --signatures", "{{\"path\": \"a.rs\", \"mode\": \"signatures\"}}"), ("search", "x src --include *.rs -i --fixed --max 7", "{{\"pattern\": \"x\", \"path\": \"src\", \"include\": \"*.rs\", \"ignore_case\": true, \"fixed_strings\": true, \"max_results\": 7}}"), ("search", "-g *.rs -g !b -- -x", "{{\"pattern\": \"-x\", \"globs\": [\"*.rs\", \"!b\"]}}"), ("tree", "", "{{}}"), ("tree", "src --depth 1 --hidden --no-ignore", "{{\"path\": \"src\", \"depth\": 1, \"hidden\": true, \"no_ignore\": true}}"), ("glob", "*.nix --kind file", "{{\"pattern\": \"*.nix\", \"kind\": \"file\"}}"), ("symbols", "main --kind fn --limit 3", "{{\"query\": \"main\", \"kind\": \"fn\", \"limit\": 3}}"), ("uses", "main --stale", "{{\"name\": \"main\", \"stale\": true}}"), ("deps", "a.rs", "{{\"path\": \"a.rs\"}}"), ("impact", "src --limit 2", "{{\"path\": \"src\", \"limit\": 2}}")].to_vec () : Vec (&str, &str, &str)
+  cases = [("read", "a.rs", "{{\"path\": \"a.rs\"}}"), ("read", "a.rs --lines 3-9", "{{\"path\": \"a.rs\", \"mode\": \"lines:3-9\"}}"), ("read", "--tail=5 a.rs", "{{\"path\": \"a.rs\", \"mode\": \"tail:5\"}}"), ("read", "a.rs --signatures", "{{\"path\": \"a.rs\", \"mode\": \"signatures\"}}"), ("search", "x src --include *.rs -i --fixed --max 7", "{{\"pattern\": \"x\", \"path\": \"src\", \"include\": \"*.rs\", \"ignore_case\": true, \"fixed_strings\": true, \"max_results\": 7}}"), ("search", "-g *.rs -g !b -- -x", "{{\"pattern\": \"-x\", \"globs\": [\"*.rs\", \"!b\"]}}"), ("tree", "", "{{}}"), ("tree", "src --depth 1 --hidden --no-ignore", "{{\"path\": \"src\", \"depth\": 1, \"hidden\": true, \"no_ignore\": true}}"), ("glob", "*.nix --kind file", "{{\"pattern\": \"*.nix\", \"kind\": \"file\"}}"), ("symbols", "main --kind fn --limit 3", "{{\"query\": \"main\", \"kind\": \"fn\", \"limit\": 3}}"), ("uses", "main --stale", "{{\"name\": \"main\", \"stale\": true}}"), ("deps", "a.rs", "{{\"path\": \"a.rs\"}}"), ("impact", "src --limit 2", "{{\"path\": \"src\", \"limit\": 2}}"), ("search", "$F($$$) src --ast", "{{\"pattern\": \"$F($$$)\", \"path\": \"src\", \"ast\": true}}"), ("map", "", "{{}}"), ("map", "src --budget 800 --stale", "{{\"path\": \"src\", \"budget_tokens\": 800, \"stale\": true}}")].to_vec () : Vec (&str, &str, &str)
   mut it = cases.into_iter ()
   loop
     Some c = it.next () else break
@@ -180,7 +183,7 @@ test "each subcommand is its MCP call"
     assert_eq! \-> a.args \-> json expected \-> "{tool} {line}"
 
 test "a bad command line is refused, not guessed at"
-  cases = [("read", ""), ("read", "a b"), ("read", "a --max 3"), ("read", "a --tail x"), ("read", "a --lines"), ("search", "x --max 0"), ("search", "x --hidden=yes"), ("glob", "x --kind link"), ("deps", "x --limit 3"), ("shell", "id")].to_vec () : Vec (&str, &str)
+  cases = [("read", ""), ("read", "a b"), ("read", "a --max 3"), ("read", "a --tail x"), ("read", "a --lines"), ("search", "x --max 0"), ("search", "x --hidden=yes"), ("glob", "x --kind link"), ("deps", "x --limit 3"), ("shell", "id"), ("map", "a b"), ("map", "--limit 3"), ("map", "--budget 0"), ("read", "a --ast")].to_vec () : Vec (&str, &str)
   mut it = cases.into_iter ()
   loop
     Some c = it.next () else break
