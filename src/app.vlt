@@ -34,7 +34,7 @@ import id_effect::{Effect, HNil, Never, Schedule, sync}
 
 import crate::mcp::respond
 import crate::policy::{Policy, Verdict, build, builtin_roots, from_json_adding, refusal, verdict, with_root}
-import crate::tools::{Server, call, server_of, with_cache}
+import crate::tools::{Server, bare_of, call, server_of, with_cache}
 
 pub const USAGE : &str = "usage: vctx [mcp]          the MCP server on stdio\n       vctx check PATH...  the policy's decision on each path\n       vctx policy         the deny globs and roots in force\n       vctx index          build or refresh the code index of the work tree here\n       vctx export read-rules|sandbox\n                           the built-in globs as Claude Code deny rules / sandbox entries\n       vctx hook pre-tool-use [--rewrite]\n                           Claude Code's PreToolUse hook (JSON on stdin); --rewrite turns plain reads in Bash into vctx\n       vctx hook post-tool-use | pre-compact\n                           one line for an unchanged native re-read; forget the session's reads"
 
@@ -83,10 +83,11 @@ one_line srv =
         handle.flush ().ok ()
       true
 
--- The server: `step`, repeated while stdin is open.
+-- The server: `step`, repeated while stdin is open. Its answers are bare
+-- (no header repeating the path or range asked for).
 pub serve : Server -> Effect u64 Never HNil
 serve srv =
-  shared = Arc::new srv
+  shared = Arc::new $ bare_of srv
   Effect::repeat (move \-> step $ shared.clone ()) ((Schedule::forever ()).while_input (\more -> *more))
 
 home_and_cwd : Result (String, String) String

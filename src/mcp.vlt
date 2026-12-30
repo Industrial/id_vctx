@@ -91,7 +91,7 @@ scratch tag =
   (std::fs::write (dir.join "proj/.env") "SECRET=1\n").ok ()
   home   = dir.to_string_lossy ().to_string ()
   policy = (crate::policy::build (&home) (&["~".to_string ()].to_vec ()) (&Vec::new ())).expect "policy"
-  crate::tools::server_of policy "{home}/proj" "{home}/.local/state/vctx/audit.jsonl"
+  crate::tools::bare_of $ crate::tools::server_of policy "{home}/proj" "{home}/.local/state/vctx/audit.jsonl"
 
 @cfg test
 parsed : Option String -> Value
@@ -117,7 +117,7 @@ test "tools/list names the ten tools with schemas"
 test "tools/call answers plain text; a refusal is an error result, not a protocol error"
   srv      = scratch "call"
   ok       = parsed $ respond (&srv) "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"read\",\"arguments\":{{\"path\":\"a.txt\"}}}}}}"
-  expected = "a.txt (1 lines)\nalpha\n"
+  expected = "alpha\n"
   assert_eq! \-> ok["result"]["content"][0]["text"] \-> expected
   assert_eq! \-> ok["result"]["isError"] \-> false
   no = parsed $ respond (&srv) "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"read\",\"arguments\":{{\"path\":\".env\"}}}}}}"

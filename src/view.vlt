@@ -104,9 +104,39 @@ lines_of label text from to =
 
 -- The last `n` lines, numbered.
 pub tail_of : &str -> &str -> usize -> String
-tail_of label text n =
+tail_of label text n = lines_of label text (tail_start text n) usize::MAX
+
+-- The line the last `n` lines start at.
+pub tail_start : &str -> usize -> usize
+tail_start text n = (total_lines text).saturating_sub n + 1
+
+-- The MCP tool's answers (#1072). The agent named the path and the range, so
+-- no header repeats them: never larger than the built-in Read of the same
+-- range. A cut, or a range past the end, still says so.
+
+-- The file whole, as it is on disk.
+pub bare_full_of : &str -> String
+bare_full_of text =
+  total          = total_lines text
+  (body, _, cut) = shown text 1 usize::MAX false
+  | total == 0 = "(empty file)\n".to_string ()
+  | _          =
+    | cut is None   = body
+    | cut is Some n = "{body}[cut at line {n} of {total}: the rest is lines:{n}-{total}]\n"
+
+-- A range, numbered exactly as the built-in Read numbers it: `N<tab>line`,
+-- with no newline after the last.
+pub bare_lines_of : &str -> usize -> usize -> String
+bare_lines_of text from to =
   total = total_lines text
-  lines_of label text (total.saturating_sub n + 1) usize::MAX
+  | from > total = "nothing at line {from}: the file has {total} lines\n"
+  | _            =
+    last =
+      | to > total = total
+      | _          = to
+    (body, _, cut) = shown text from last true
+    | cut is None   = ((body.strip_suffix '\n').unwrap_or (&body)).to_string ()
+    | cut is Some n = "{body}[cut: the rest is lines:{n}-{last}]\n"
 
 -- The outline rule for a file name, by extension (or name), if there is one.
 pub rule_for : &str -> Option (&'static str)
@@ -188,6 +218,20 @@ test "lines: numbered, clamped to the file"
   assert_eq! \-> lines_of "f" "a\n" 5 9 \-> "f (1 lines): nothing at line 5\n"
   assert_eq! \-> tail_of "f" "a\nb\nc\n" 2 \-> "f lines 2-3 of 3\n2\tb\n3\tc\n"
   assert_eq! \-> tail_of "f" "a\n" 5 \-> "f lines 1-1 of 1\n1\ta\n"
+
+test "bare: the built-in Read's own bytes for a range, the text as it is for full"
+  assert_eq! \-> bare_lines_of "a\nb\nc\n" 2 9 \-> "2\tb\n3\tc"
+  assert_eq! \-> bare_lines_of "a\n\n" 1 2 \-> "1\ta\n2\t"
+  assert_eq! \-> bare_lines_of "a\n" 5 9 \-> "nothing at line 5: the file has 1 lines\n"
+  assert_eq! \-> bare_lines_of "a\nb\nc\n" (tail_start "a\nb\nc\n" 2) usize::MAX \-> "2\tb\n3\tc"
+  assert_eq! \-> bare_full_of "one\ntwo\n" \-> "one\ntwo\n"
+  assert_eq! \-> bare_full_of "" \-> "(empty file)\n"
+  big  = ((1..2501).map (\i -> "line {i}")).collect () : Vec String
+  text = big.join "\n"
+  out  = bare_full_of $ &text
+  assert! \-> out.starts_with "line 1\n" && out.ends_with "[cut at line 2001 of 2500: the rest is lines:2001-2500]\n"
+  rng = bare_lines_of (&text) 1 usize::MAX
+  assert! \-> rng.ends_with "[cut: the rest is lines:2001-2500]\n" && rng.contains "2000\tline 2000\n"
 
 test "signatures: the declarations, numbered"
   src = "use x;\n\npub fn a() {{}}\nfn b() {{}}\nstruct S;\nimpl S {{\n    pub async fn c(&self) {{}}\n}}\n"

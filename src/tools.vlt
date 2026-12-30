@@ -11,7 +11,7 @@ import serde_json::{Map, Value}
 
 import crate::index::{Index, build, deps_of, drift, header_of, impact_of, load, refusal_of, save, settled, stale, store_of, symbols_of, uses_of}
 import crate::policy::{Policy, Verdict, refusal, verdict}
-import crate::view::{Mode, binary, full_of, lines_of, parse_mode, signatures_of, tail_of, total_lines}
+import crate::view::{Mode, bare_full_of, bare_lines_of, binary, full_of, lines_of, parse_mode, signatures_of, tail_of, tail_start, total_lines}
 import crate::walk::{Found, Pick, Reach, Search, glob, left_note, project_root, reach, search, shown_as, tree}
 
 -- Files larger than this are not read at all (a range of a huge log is a job
@@ -22,7 +22,8 @@ pub const MAX_READ_BYTES : u64 = 16777216
 -- audit log's path, and what `read` has served whole (path -> size:mtime), so
 -- an unchanged file is not sent twice. For the code index: the root it covers
 -- (the work tree around the working directory), the directory its store lives
--- in, and the index itself once loaded or built.
+-- in, and the index itself once loaded or built. `bare`: the MCP server's
+-- answers, which name no path or range the agent already gave (view.vlt).
 @derive Clone
 pub data Server
   pub policy Policy
@@ -32,6 +33,7 @@ pub data Server
   pub root   String
   pub cache  String
   pub index  (Arc (Mutex (Option Index)))
+  pub bare   bool
 
 pub server_of : Policy -> String -> String -> Server
 server_of policy cwd audit =
@@ -45,7 +47,15 @@ server_of policy cwd audit =
     root,
     cache,
     index = Arc::new $ Mutex::new None,
+    bare = false,
   }
+
+-- The same server answering as the MCP tools do: without headers.
+pub bare_of : Server -> Server
+bare_of srv = Server {
+  bare = true,
+  ...srv
+}
 
 -- The same server with its code index stored under `cache`.
 pub with_cache : Server -> String -> Server
@@ -166,9 +176,14 @@ read_served srv path mode fresh =
           logged srv "read" "served" ([path.to_string ()].to_vec ()) ""
           | mode is Mode::Full       =
             | already_seen srv path (fingerprint $ &m) && !fresh = ok_answer "{label}: unchanged since you read it whole in this session ({total_lines (&text)} lines). Pass fresh=true to get the text again."
+            | srv.bare                                           = ok_answer $ bare_full_of $ &text
             | _                                                  = ok_answer $ full_of (&label) (&text)
-          | mode is Mode::Lines a b  = ok_answer $ lines_of (&label) (&text) a b
-          | mode is Mode::Tail n     = ok_answer $ tail_of (&label) (&text) n
+          | mode is Mode::Lines a b  =
+            | srv.bare = ok_answer $ bare_lines_of (&text) a b
+            | _        = ok_answer $ lines_of (&label) (&text) a b
+          | mode is Mode::Tail n     =
+            | srv.bare = ok_answer $ bare_lines_of (&text) (tail_start (&text) n) usize::MAX
+            | _        = ok_answer $ tail_of (&label) (&text) n
           | mode is Mode::Signatures =
             | signatures_of (&label) (&text) is Ok o    = ok_answer o
             | signatures_of (&label) (&text) is Err why = err_answer why
