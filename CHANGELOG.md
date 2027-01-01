@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.4 - 2027-01-01
+
+### Fixes and other changes
+
+- chore(deps): bump id_effect to v0.15.0 (#11) (57f66b8)
+
 ## 0.2.3 - 2026-12-31
 
 ### Fixes and other changes
